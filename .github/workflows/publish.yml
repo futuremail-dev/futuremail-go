@@ -1,0 +1,133 @@
+name: Publish Go module
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        description: Exact unpublished version to retry (blank runs tests only)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'futuremail-dev/futuremail-go' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Validate release version
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          RETRY: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, tomllib, urllib.request
+          from pathlib import Path
+          def version(data):
+              return data.strip()
+
+          def stable(v):
+              if not re.fullmatch(r"(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}", v):
+                  raise SystemExit("Expected stable x.y.z version")
+              return tuple(map(int, v.split(".")))
+
+          v = version(Path("VERSION").read_text())
+          current = stable(v)
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              before = os.environ["BEFORE"]
+              if before == "0" * 40:
+                  print("Initial mirror. Bootstrap separately after testing.")
+                  raise SystemExit(0)
+              if not re.fullmatch("[0-9a-f]{40}", before):
+                  raise SystemExit("Invalid base revision")
+              old = version(subprocess.check_output(["git", "show", before + ":VERSION"], text=True))
+              if v == old:
+                  print("No version change")
+                  raise SystemExit(0)
+              if current <= stable(old):
+                  raise SystemExit("Version must increase")
+          elif not os.environ["RETRY"]:
+              print("Dry run")
+              raise SystemExit(0)
+          elif os.environ["RETRY"] != v:
+              raise SystemExit("Retry version differs from manifest")
+
+          tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          published = [tag[1:] for tag in tags]
+          if v in published:
+              print("Already released")
+              raise SystemExit(0)
+          if any(current <= stable(p) for p in published):
+              raise SystemExit("Version must exceed previous releases")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"release={v}", file=out)
+          PY
+      - name: Test
+        run: |
+          test "$(go list -m)" = github.com/futuremail-dev/futuremail-go
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+
+  publish:
+    needs: build
+    if: needs.build.outputs.release != ''
+    concurrency: go-release
+    environment: go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.release }}
+    steps:
+      - name: Require the tested commit to still be main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - name: Create immutable version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
+
+  verify:
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.build.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Verify public download against released source
+        run: |
+          module=github.com/futuremail-dev/futuremail-go
+          export GOPROXY=https://proxy.golang.org
+          for i in {1..30}; do
+            if go mod download -json "$module@v$VERSION" > "$RUNNER_TEMP/module.json"; then
+              dir=$(jq -er .Dir "$RUNNER_TEMP/module.json")
+              for file in *.go go.mod LICENSE; do cmp "$file" "$dir/$file"; done
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
